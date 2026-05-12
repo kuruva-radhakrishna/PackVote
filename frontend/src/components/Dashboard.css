@@ -1,0 +1,109 @@
+.dashboard-grid {
+  display: grid;
+  grid-template-columns: 1fr 2fr;
+  gap: 24px;
+  margin-top: 20px;
+  text-align: left;
+}
+
+.card {
+  background: white;
+  padding: 24px;
+  border-radius: 12px;
+  box-shadow: 0 4px 6px rgba(0,0,0,0.05);
+  margin-bottom: 24px;
+}
+
+h3 {
+  margin-top: 0;
+  margin-bottom: 16px;
+  font-size: 1.25rem;
+}
+
+.input-field {
+  width: 100%;
+  padding: 12px;
+  margin-bottom: 12px;
+  border: 1px solid #ddd;
+  border-radius: 6px;
+  font-size: 1rem;
+  box-sizing: border-box;
+}
+
+.primary-btn {
+  background-color: #2ecc71;
+  color: white;
+  width: 100%;
+}
+
+.primary-btn:hover { background-color: #27ae60; }
+
+.secondary-btn {
+  background-color: #3498db;
+  color: white;
+  width: 100%;
+}
+
+.secondary-btn:hover { background-color: #2980b9; }
+
+.nav-right {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+}
+
+.user-greeting {
+  font-weight: 500;
+  color: #555;
+}
+
+.trip-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.trip-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 16px;
+  border: 1px solid #eee;
+  border-radius: 8px;
+  margin-bottom: 12px;
+  transition: transform 0.1s ease;
+}
+
+.trip-item:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 4px 8px rgba(0,0,0,0.05);
+}
+
+.trip-info h4 {
+  margin: 0 0 8px 0;
+  font-size: 1.1rem;
+}
+
+.status-badge {
+  font-size: 0.8rem;
+  padding: 4px 8px;
+  border-radius: 12px;
+  background-color: #f1c40f;
+  color: #fff;
+  font-weight: bold;
+}
+
+.status-badge.completed { background-color: #2ecc71; }
+
+.enter-btn {
+  background-color: #2c3e50;
+  color: white;
+  padding: 8px 16px;
+}
+
+.enter-btn:hover { background-color: #1a252f; }
+
+.empty-state {
+  color: #888;
+  font-style: italic;
+}

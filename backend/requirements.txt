@@ -1,0 +1,17 @@
+fastapi
+uvicorn
+pymongo
+google-genai
+google-auth
+requests
+pydantic
+python-dotenv
+pettingzoo
+ray[rllib]
+torch
+pandas
+numpy
+gymnasium
+sentence-transformers
+transformers
+websocket-client

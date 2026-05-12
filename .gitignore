@@ -1,0 +1,13 @@
+backend/.env
+backend/myenv
+backend/__pycache__
+backend/seed.py
+backend/packvote_custom_nlp
+backend/generate_dataset.py
+backend/travel_constraints_dataset.jsonl
+backend/extractor_test.py
+report/
+
+frontend/.env
+frontend/.venv
+frontend/dist/
