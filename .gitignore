@@ -1,12 +1,16 @@
 backend/.env
 backend/myenv
 backend/__pycache__
+backend/ai/__pycache__
 backend/seed.py
 backend/packvote_custom_nlp
 backend/generate_dataset.py
 backend/travel_constraints_dataset.jsonl
 backend/extractor_test.py
+backend/server.log
 report/
+.DS_Store
+backend/.DS_Store
 
 frontend/.env
 frontend/.venv
