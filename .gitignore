@@ -14,4 +14,3 @@ backend/.DS_Store
 
 frontend/.env
 frontend/.venv
-frontend/dist/

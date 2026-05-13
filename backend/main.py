@@ -219,33 +219,34 @@ def create_trip(trip: TripCreate):
 
 
 def _background_intent_extraction(trip_id: str, user_id: str, message: str):
-    print(f"\n--- 🤖 AI EXTRACTION INITIATED FOR USER {user_id} ---")
+    print(f"\n--- AI EXTRACTION FOR USER {user_id} ---")
     try:
-        # 1. Send ONLY the message to our Colab microservice
-        print(f"Sending message: '{message}'")
         extracted_json = extract_constraints(message)
-        
-        print(f"Received JSON from Cloud: {extracted_json}")
+        print(f"Extracted: {extracted_json}")
 
-        # 2. Save constraints if ANY field was extracted
         if extracted_json and any([
             extracted_json.get("budget_max") is not None,
             extracted_json.get("dates") is not None,
             extracted_json.get("vibes_preferred") is not None
         ]):
-            print(f"Saving constraints to MongoDB for Trip ID: {trip_id}...")
             db.trips.update_one(
                 {"_id": ObjectId(trip_id), "members.user_id": user_id},
                 {"$set": {"members.$.constraints": extracted_json}}
             )
-            print("Constraints saved to database!")
-        else:
-            print("No actionable constraints found in the message. Database ignored.")
-            
+            print("Constraints saved.")
+
+        # Auto-generate destinations for any cities mentioned
+        try:
+            from ai.destination_generator import process_message_for_destinations
+            newly_added = process_message_for_destinations(message, db)
+            if newly_added:
+                print(f"[DestGen] Auto-added destinations: {newly_added}")
+        except Exception as dg_err:
+            print(f"[DestGen] Skipped: {dg_err}")
+
     except Exception as e:
-        print(f"❌ CRITICAL BACKGROUND ERROR: {e}")
-        
-    print("---------------------------------------------------\n")
+        print(f"BACKGROUND ERROR: {e}")
+    print("-------------------------------------------\n")
 
 
 @app.get("/trips/{trip_id}/messages")
@@ -288,52 +289,126 @@ def _run_negotiation_task(trip_id: str):
     trip = db.trips.find_one({"_id": ObjectId(trip_id)})
     members = trip.get('members', [])
 
+    # ── Check if city-specific places were generated ───────────
+    from ai.destination_generator import extract_city_from_chat
+    messages = trip.get("messages", [])
+    user_texts = [m.get("message", "") for m in messages if m.get("role") == "user"]
+    all_texts = user_texts + [trip.get("trip_name", "")]
+    detected_cities = extract_city_from_chat([t for t in all_texts if t.strip()])
+
+    city_places_count = 0
+    tag = None
+    if detected_cities:
+        # Try exact tag match first, then any generated places
+        tag = ", ".join(detected_cities)
+        city_places_count = db.destinations.count_documents({"_generated_for": tag})
+        if city_places_count == 0:
+            # Try matching any generated places that contain any of the detected cities
+            for city in detected_cities:
+                count = db.destinations.count_documents(
+                    {"_generated_for": {"$regex": city, "$options": "i"}}
+                )
+                if count >= 10:
+                    tag = db.destinations.find_one(
+                        {"_generated_for": {"$regex": city, "$options": "i"}}
+                    ).get("_generated_for")
+                    city_places_count = count
+                    break
+
+    if city_places_count >= 10:
+        print(f"[Negotiation] Using {city_places_count} AI-generated places for {tag}")
+        base_cursor = db.destinations.find({"_generated_for": tag})
+    else:
+        print(f"[Negotiation] No city places found, using seeded global destinations")
+        base_cursor = db.destinations.find({"_generated_for": {"$exists": False}})
+
     # ── AI Semantic Pre-Filter ─────────────────────────────────
     from ai.pipeline import run_ai_pipeline_safe
-
     ai_results = run_ai_pipeline_safe(trip_id, db, top_k=5)
 
     if ai_results:
         candidate_names = {r["destination"] for r in ai_results}
-
-        print(
-            f"[AI Pipeline] Reduced destination space "
-            f"to {len(candidate_names)} candidates: {candidate_names}"
-        )
-
+        print(f"[AI Pipeline] Reduced to {len(candidate_names)} candidates: {candidate_names}")
         db.trips.update_one(
             {"_id": ObjectId(trip_id)},
             {"$set": {"ai_prefilter_results": ai_results}}
         )
-
-        destinations_cursor = db.destinations.find(
-            {"city_name": {"$in": list(candidate_names)}}
-        )
+        # Filter from the correct pool (city or global)
+        all_pool = list(base_cursor)
+        destinations_list = [d for d in all_pool
+                             if d.get("city_name") in candidate_names]
+        # If filter returns nothing, use full pool
+        if not destinations_list:
+            destinations_list = all_pool
     else:
-        print("[AI Pipeline] Fallback -> full destination set")
-        destinations_cursor = db.destinations.find({})
+        print("[AI Pipeline] Fallback -> full destination pool")
+        destinations_list = list(base_cursor)
     # ──────────────────────────────────────────────────────────
 
     try:
         if os.environ.get("RENDER"):
-            print("☁️ Cloud environment detected. Running lightweight simulation to save RAM...")
-            top_3_recommendations = run_lightweight_simulation(members, list(destinations_cursor))
+            print("Cloud mode: running lightweight simulation...")
+            top_3_recommendations = run_lightweight_simulation(members, destinations_list)
         else:
-            print("💻 Local environment detected. Booting heavy Ray RLlib MARL Engine...")
-            # DEFERRED IMPORT: Only load Ray and PyTorch if we are NOT on Render
-            from marl_bridge import run_marl_simulation 
-            top_3_recommendations = run_marl_simulation(members, destinations_cursor)
+            print("Local mode: running MARL engine...")
+            from marl_bridge import run_marl_simulation
+            top_3_recommendations = run_marl_simulation(members, iter(destinations_list))
 
         db.trips.update_one(
-            {"_id": ObjectId(trip_id)}, 
-            {"$set": {
-                "ai_recommendations": top_3_recommendations,
-                "status": "Voting" 
-            }}
+            {"_id": ObjectId(trip_id)},
+            {"$set": {"ai_recommendations": top_3_recommendations, "status": "Voting"}}
         )
     except Exception as e:
-        print(f"Negotiation Background Error: {e}")
+        print(f"Negotiation Error: {e}")
         db.trips.update_one({"_id": ObjectId(trip_id)}, {"$set": {"status": "Pending"}}) 
+
+
+@app.get("/trips/{trip_id}/check_destinations")
+def check_destinations(trip_id: str):
+    try:
+        trip = db.trips.find_one({"_id": ObjectId(trip_id)})
+    except InvalidId:
+        raise HTTPException(status_code=400, detail="Invalid Trip ID")
+    if not trip:
+        raise HTTPException(status_code=404, detail="Trip not found")
+
+    from ai.destination_generator import extract_city_from_chat
+
+    messages = trip.get("messages", [])
+    user_texts = [m.get("message", "") for m in messages if m.get("role") == "user"]
+    all_texts = user_texts + [trip.get("trip_name", "")]
+
+    detected_cities = extract_city_from_chat([t for t in all_texts if t.strip()])
+
+    if not detected_cities:
+        return {"needs_city": True, "detected_cities": [], "places_ready": False}
+
+    tag = ", ".join(detected_cities)
+    count = db.destinations.count_documents({"_generated_for": tag})
+    places_ready = count >= 10
+
+    return {
+        "needs_city": False,
+        "detected_cities": detected_cities,
+        "places_ready": places_ready,
+        "places_count": count
+    }
+
+
+@app.post("/trips/{trip_id}/seed_city")
+def seed_city_for_trip(trip_id: str, body: dict):
+    raw_input = body.get("city", "").strip()
+    if not raw_input:
+        raise HTTPException(status_code=400, detail="City name is required")
+
+    from ai.destination_generator import seed_city_destinations
+    count = seed_city_destinations(raw_input, db)
+    if count == 0:
+        raise HTTPException(status_code=422,
+            detail=f"Could not generate places for '{raw_input}'. Try different city names.")
+
+    return {"message": f"Generated {count} places for: {raw_input}",
+            "input": raw_input, "places_count": count}
 
 
 @app.post("/trips/{trip_id}/negotiate")
@@ -341,7 +416,8 @@ def trigger_marl_negotiation(trip_id: str, background_tasks: BackgroundTasks):
     trip = db.trips.find_one({"_id": ObjectId(trip_id)})
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found")
-    
+    if trip.get("status") == "AI_Generating":
+        return {"message": "Negotiation already in progress.", "status": "AI_Generating"}
     db.trips.update_one({"_id": ObjectId(trip_id)}, {"$set": {"status": "AI_Generating"}})
     background_tasks.add_task(_run_negotiation_task, trip_id)
     return {"message": "Negotiation Started. Polling required.", "status": "AI_Generating"}
@@ -453,6 +529,24 @@ def calculate_rcv_winner(votes_list):
         for ballot in ballots:
             if lowest_dest in ballot:
                 ballot.remove(lowest_dest)
+
+@app.post("/trips/{trip_id}/reset")
+def reset_trip_to_pending(trip_id: str):
+    trip = db.trips.find_one({"_id": ObjectId(trip_id)})
+    if not trip:
+        raise HTTPException(status_code=404, detail="Trip not found")
+    if trip.get("status") not in ("Voting", "AI_Generating"):
+        raise HTTPException(status_code=400, detail="Trip can only be reset from Voting or AI_Generating status")
+    db.trips.update_one(
+        {"_id": ObjectId(trip_id)},
+        {"$set": {
+            "status": "Pending",
+            "ai_recommendations": [],
+            "ai_prefilter_results": None
+        }}
+    )
+    return {"message": "Trip reset to discussion phase.", "status": "Pending"}
+
 
 @app.post("/trips/{trip_id}/declare_winner")
 def declare_winner(trip_id: str):

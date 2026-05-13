@@ -7,413 +7,471 @@ export default function TripRoom({ tripId, user, onBack }) {
   const [trip, setTrip] = useState(null);
   const [isNegotiating, setIsNegotiating] = useState(false);
   const [hasVoted, setHasVoted] = useState(false);
-
-  // --- NEW: Track the order of clicked destinations ---
   const [rankedChoices, setRankedChoices] = useState([]);
-  const [explanations, setExplanations] = useState({});  // {destination: xai_data}
-  const [expandedXai, setExpandedXai] = useState(null);  // destination name currently expanded
+  const [explanations, setExplanations] = useState({});
+  const [expandedXai, setExpandedXai] = useState(null);
+  const [cityModal, setCityModal] = useState(null); // null | {missing, detected}
+  const [cityInput, setCityInput] = useState("");
+  const [cityLoading, setCityLoading] = useState(false);
+  const [cityError, setCityError] = useState("");
 
   const ws = useRef(null);
   const chatEndRef = useRef(null);
   const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
-  // Auto-scroll to the latest message
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
   const fetchMessages = async () => {
     try {
-      const response = await fetch(`${API_URL}/trips/${tripId}/messages`);
-      if (response.ok) {
-        const pastMessages = await response.json();
-        setMessages(pastMessages);
-      }
-    } catch (error) {
-      console.error("Failed to fetch past messages", error);
-    }
+      const r = await fetch(`${API_URL}/trips/${tripId}/messages`);
+      if (r.ok) setMessages(await r.json());
+    } catch (e) { console.error(e); }
   };
 
   const fetchTripDetails = async () => {
     try {
-      const response = await fetch(`${API_URL}/trips/${tripId}`);
-      if (response.ok) {
-        const data = await response.json();
+      const r = await fetch(`${API_URL}/trips/${tripId}`);
+      if (r.ok) {
+        const data = await r.json();
         setTrip(data);
-        if (data.status === "Voting") {
+        if (data.status === "Voting" || data.status === "Completed") {
           setIsNegotiating(false);
-          // Fetch XAI explanations once voting starts
-          fetchExplanations();
+          if (data.ai_prefilter_results?.length > 0) {
+            const idx = {};
+            data.ai_prefilter_results.forEach(e => { idx[e.destination] = e; });
+            setExplanations(idx);
+          } else {
+            fetchExplanations();
+          }
         }
       }
-    } catch (error) {
-      console.error("Failed to fetch trip details", error);
-    }
+    } catch (e) { console.error(e); }
   };
 
   const fetchExplanations = async () => {
     try {
-      const response = await fetch(`${API_URL}/trips/${tripId}/explain`);
-      if (response.ok) {
-        const data = await response.json();
-        // Index by destination name for O(1) lookup in render
-        const indexed = {};
-        (data.explanations || []).forEach((exp) => {
-          indexed[exp.destination] = exp;
-        });
-        setExplanations(indexed);
+      const r = await fetch(`${API_URL}/trips/${tripId}/explain`);
+      if (r.ok) {
+        const data = await r.json();
+        const idx = {};
+        (data.explanations || []).forEach(e => { idx[e.destination] = e; });
+        setExplanations(idx);
       }
-    } catch (error) {
-      console.error("Failed to fetch explanations", error);
-    }
+    } catch (e) { console.error(e); }
   };
 
   useEffect(() => {
     fetchTripDetails();
     fetchMessages();
-
-    // Poll for updates every 3 seconds if we are waiting on the AI
-    const pollInterval = setInterval(fetchTripDetails, 3000);
-    return () => clearInterval(pollInterval);
+    const poll = setInterval(fetchTripDetails, 3000);
+    return () => clearInterval(poll);
   }, [tripId]);
 
   useEffect(() => {
-    const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${wsProtocol}//${API_URL.split("//")[1]}/ws/trips/${tripId}/chat/${user.id}/${encodeURIComponent(user.name)}`;
-    const socket = new WebSocket(wsUrl);
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const url = `${proto}//${API_URL.split("//")[1]}/ws/trips/${tripId}/chat/${user.id}/${encodeURIComponent(user.name)}`;
+    const socket = new WebSocket(url);
     ws.current = socket;
-
-    socket.onopen = () => console.log("Connected to PackVote real-time chat!");
-
-    socket.onmessage = (event) => {
-      try {
-        const incomingData = JSON.parse(event.data);
-        setMessages((prev) => [...prev, incomingData]);
-      } catch (e) {
-        setMessages((prev) => [
-          ...prev,
-          { user_name: "System", message: event.data },
-        ]);
-      }
+    socket.onopen = () => console.log("WS connected");
+    socket.onmessage = (e) => {
+      try { setMessages(p => [...p, JSON.parse(e.data)]); }
+      catch { setMessages(p => [...p, { user_name: "System", message: e.data }]); }
     };
-
-    return () => {
-      if (socket.readyState === 1) {
-        socket.close();
-      }
-    };
+    return () => { if (socket.readyState === 1) socket.close(); };
   }, [tripId, user]);
 
   const handleSendMessage = (e) => {
     e.preventDefault();
     if (!newMessage.trim() || !ws.current) return;
-
     ws.current.send(newMessage);
     setNewMessage("");
   };
 
   const handleGenerateAI = async () => {
+    if (isNegotiating) return;
+    try {
+      const r = await fetch(`${API_URL}/trips/${tripId}/check_destinations`);
+      const check = await r.json();
+
+      if (!check.needs_city && check.detected_cities?.length > 0 && !check.places_ready) {
+        const citiesStr = check.detected_cities.join(", ");
+        setCityModal({ auto: true, detected_cities: check.detected_cities });
+        setCityInput(citiesStr);
+        setCityError("");
+        return;
+      }
+
+      if (check.needs_city) {
+        setCityModal({ auto: false, detected_cities: [] });
+        setCityInput("");
+        setCityError("");
+        return;
+      }
+
+      await triggerNegotiation();
+    } catch (e) {
+      console.error("check_destinations failed", e);
+      await triggerNegotiation();
+    }
+  };
+
+  const triggerNegotiation = async () => {
+    if (isNegotiating) return;  // prevent double trigger
     setIsNegotiating(true);
+    setCityModal(null);
     try {
       await fetch(`${API_URL}/trips/${tripId}/negotiate`, { method: "POST" });
-    } catch (error) {
-      console.error("Error triggering AI:", error);
-      setIsNegotiating(false);
-    }
+    } catch { setIsNegotiating(false); }
   };
 
-  // --- NEW: Toggles the selection and sets the rank based on click order ---
-  const toggleRank = (destName) => {
-    if (rankedChoices.includes(destName)) {
-      // If already ranked, remove it
-      setRankedChoices((prev) => prev.filter((d) => d !== destName));
-    } else {
-      // Otherwise, add it to the end of the rankings
-      setRankedChoices((prev) => [...prev, destName]);
-    }
-  };
-
-  // --- NEW: Submits the final ordered array to the FastAPI backend ---
-  const submitRankings = async () => {
-    if (rankedChoices.length === 0) return;
-
-    // Convert array ["Miami", "Tulum"] to object {"Miami": 1, "Tulum": 2}
-    const rankingsPayload = {};
-    rankedChoices.forEach((dest, index) => {
-      rankingsPayload[dest] = index + 1;
-    });
-
+  const handleCitySubmit = async () => {
+    if (!cityInput.trim()) { setCityError("Please enter a city name."); return; }
+    setCityLoading(true);
+    setCityError("");
     try {
-      const response = await fetch(`${API_URL}/trips/${tripId}/vote`, {
+      const r = await fetch(`${API_URL}/trips/${tripId}/seed_city`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          user_id: user.id,
-          rankings: rankingsPayload,
-        }),
+        body: JSON.stringify({ city: cityInput.trim() }),
       });
-
-      if (response.ok) {
-        setHasVoted(true);
+      if (r.ok) {
+        const data = await r.json();
+        // City seeded — now trigger negotiation
+        await triggerNegotiation();
+      } else {
+        const err = await r.json();
+        setCityError(err.detail || "Could not generate city. Try a different name.");
       }
-    } catch (error) {
-      console.error("Error submitting vote:", error);
+    } catch {
+      setCityError("Network error. Please try again.");
+    } finally {
+      setCityLoading(false);
     }
+  };
+
+  const handleSkipCity = async () => {
+    // User skips — use seeded destinations as fallback
+    await triggerNegotiation();
+  };
+
+  const toggleRank = (name) => {
+    setRankedChoices(p =>
+      p.includes(name) ? p.filter(d => d !== name) : [...p, name]
+    );
+  };
+
+  const submitRankings = async () => {
+    if (!rankedChoices.length) return;
+    const payload = {};
+    rankedChoices.forEach((d, i) => { payload[d] = i + 1; });
+    const r = await fetch(`${API_URL}/trips/${tripId}/vote`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: user.id, rankings: payload }),
+    });
+    if (r.ok) setHasVoted(true);
   };
 
   const handleDeclareWinner = async () => {
-    try {
-      const response = await fetch(
-        `${API_URL}/trips/${tripId}/declare_winner`,
-        { method: "POST" },
-      );
-      if (response.ok) {
-        fetchTripDetails();
-      } else {
-        alert("Make sure at least one person has voted first!");
-      }
-    } catch (error) {
-      console.error("Error declaring winner:", error);
+    const r = await fetch(`${API_URL}/trips/${tripId}/declare_winner`, { method: "POST" });
+    if (r.ok) fetchTripDetails();
+    else alert("Make sure at least one person has voted first!");
+  };
+
+  const handleResetToDiscussion = async () => {
+    if (!window.confirm("Go back to discussion? This will clear current recommendations.")) return;
+    const r = await fetch(`${API_URL}/trips/${tripId}/reset`, { method: "POST" });
+    if (r.ok) {
+      setHasVoted(false);
+      setRankedChoices([]);
+      setExplanations({});
+      fetchTripDetails();
     }
   };
 
+  const getXai = (destName) =>
+    explanations[destName] ||
+    Object.values(explanations).find(e =>
+      e.destination?.toLowerCase().includes(destName.split(",")[0].toLowerCase()) ||
+      destName.toLowerCase().includes(e.destination?.split(",")[0].toLowerCase())
+    );
+
   return (
     <div className="room-container">
+      {/* ── Navbar ── */}
       <nav className="room-nav">
-        <button onClick={onBack} className="btn back-btn">
-          ⬅ Back to Dashboard
-        </button>
-        <h2>{trip ? trip.trip_name : "Trip Room"} 🌴</h2>
-
-        {trip && trip.host_id === user.id && trip.status === "Pending" && (
-          <button
-            onClick={handleGenerateAI}
-            disabled={isNegotiating}
-            className="btn generate-btn"
-          >
-            {isNegotiating
-              ? "🤖 AI Negotiating..."
-              : "🌟 Generate AI Recommendations"}
+        <button onClick={onBack} className="btn back-btn">⬅ Back</button>
+        <h2>{trip?.trip_name || "Trip Room"} 🌴</h2>
+        {trip?.host_id === user.id && trip?.status === "Pending" && (
+          <button onClick={handleGenerateAI} disabled={isNegotiating} className="btn generate-btn">
+            {isNegotiating ? "🤖 AI Working..." : "✨ Generate AI Recommendations"}
           </button>
         )}
       </nav>
 
-      {/* THE VOTING BOARD */}
-      {trip && trip.status === "Voting" && (
-        <div className="voting-board">
-          <h3>🗳️ Voting Phase: Rank Your Choices!</h3>
+      {/* ── Body ── */}
+      <div className="room-body">
 
-          {hasVoted ? (
-            <p className="success-text">
-              ✅ Your rankings have been recorded! Waiting for others...
-            </p>
-          ) : (
-            <>
-              <p>
-                Click the destinations in order of your preference (1st, 2nd,
-                3rd).
+        {/* ── Left Panel ── */}
+        <div className="room-left">
+
+          {/* AI Generating */}
+          {(trip?.status === "AI_Generating" || isNegotiating) && (
+            <div className="ai-generating-banner">
+              <div className="ai-spinner" />
+              AI is analyzing your group's preferences and generating smart recommendations...
+            </div>
+          )}
+
+          {/* Pending state */}
+          {trip?.status === "Pending" && !isNegotiating && (
+            <div style={{ textAlign: "center", padding: "80px 20px" }}>
+              <div style={{ fontSize: "3.5rem", marginBottom: "16px" }}>💬</div>
+              <h3 style={{ color: "var(--text)", marginBottom: "8px", fontSize: "1.3rem" }}>Discussion Phase</h3>
+              <p style={{ fontSize: "0.9rem", maxWidth: "360px", margin: "0 auto" }}>
+                Chat with your group about budget, dates and vibes in the panel on the right.
+                {trip?.host_id === user.id && " When ready, click Generate AI Recommendations above."}
               </p>
-              <div className="recommendations-grid">
-                {trip.ai_recommendations.map((rec, index) => {
-                  const isString = typeof rec === "string";
-                  const destName = isString
-                    ? rec
-                    : rec.destination || rec.Destination || rec.name || "Unknown Location";
-                  const rawCost = isString
-                    ? undefined
-                    : rec.cost_index ?? rec.costIndex ?? rec["Cost Index"] ?? rec.cost;
-                  const costDisplay = rawCost !== undefined ? `${rawCost}/10` : "Unknown";
-                  const rankIndex = rankedChoices.indexOf(destName);
-                  const isRanked = rankIndex !== -1;
-                  const xai = explanations[destName];
-                  const isExpanded = expandedXai === destName;
+            </div>
+          )}
 
-                  return (
-                    <div
-                      key={index}
-                      className={`recommendation-card ${isRanked ? "ranked-card" : ""}`}
-                    >
-                      <h4>{destName}</h4>
+          {/* Voting Board */}
+          {trip?.status === "Voting" && (
+            <div className="voting-board">
+              <div className="voting-board-header">
+                <h3>🗳️ Voting Phase</h3>
+                {!hasVoted && <p>Click destinations in order of preference, then submit your rankings.</p>}
+              </div>
 
-                      <div className="card-metrics">
-                        <span className="metric">
-                          <strong>Cost</strong> {costDisplay}
-                        </span>
-                        {xai && (
-                          <>
-                            <span className="metric">
-                              <strong>Consensus</strong> {(xai.consensus_score * 100).toFixed(0)}%
-                            </span>
-                            <span className={`conflict-badge conflict-${xai.conflict_level?.replace(" ", "-")}`}>
-                              {xai.conflict_level} conflict
-                            </span>
-                          </>
-                        )}
-                      </div>
+              {hasVoted ? (
+                <div className="success-banner">✅ Your rankings recorded! Waiting for others...</div>
+              ) : (
+                <>
+                  <div className="recommendations-grid">
+                    {trip.ai_recommendations.map((rec, i) => {
+                      const isStr = typeof rec === "string";
+                      const name = isStr ? rec : rec.destination || rec.name || "Unknown";
+                      const cost = isStr ? undefined : rec.cost_index ?? rec.costIndex ?? rec.cost;
+                      const rankIdx = rankedChoices.indexOf(name);
+                      const isRanked = rankIdx !== -1;
+                      const xai = getXai(name);
+                      const expanded = expandedXai === name;
 
-                      {xai && (
-                        <div className="xai-section">
-                          <div className="xai-scores">
-                            <div className="xai-bar-row">
-                              <span className="xai-label">Semantic Match</span>
-                              <div className="xai-bar-track">
-                                <div className="xai-bar semantic" style={{ width: `${(xai.semantic_alignment * 100).toFixed(0)}%` }} />
-                              </div>
-                              <span className="xai-pct">{(xai.semantic_alignment * 100).toFixed(0)}%</span>
-                            </div>
-                            <div className="xai-bar-row">
-                              <span className="xai-label">Fairness</span>
-                              <div className="xai-bar-track">
-                                <div className="xai-bar fairness" style={{ width: `${(xai.fairness_score * 100).toFixed(0)}%` }} />
-                              </div>
-                              <span className="xai-pct">{(xai.fairness_score * 100).toFixed(0)}%</span>
-                            </div>
-                            <div className="xai-bar-row">
-                              <span className="xai-label">Enthusiasm</span>
-                              <div className="xai-bar-track">
-                                <div className="xai-bar emotion" style={{ width: `${(xai.group_enthusiasm * 100).toFixed(0)}%` }} />
-                              </div>
-                              <span className="xai-pct">{(xai.group_enthusiasm * 100).toFixed(0)}%</span>
-                            </div>
+                      return (
+                        <div key={i} className={`recommendation-card ${isRanked ? "ranked-card" : ""}`}>
+                          <h4>{name}</h4>
+
+                          <div className="card-metrics">
+                            {cost !== undefined && <span className="metric"><strong>Cost</strong> {cost}/10</span>}
+                            {xai && (
+                              <>
+                                <span className="metric"><strong>Consensus</strong> {(xai.consensus_score * 100).toFixed(0)}%</span>
+                                <span className={`conflict-badge conflict-${xai.conflict_level?.replace(" ", "-")}`}>
+                                  {xai.conflict_level} conflict
+                                </span>
+                              </>
+                            )}
+                            {!xai && rec.average_vibe_score && (
+                              <span className="metric"><strong>Vibe</strong> {(rec.average_vibe_score * 100).toFixed(0)}%</span>
+                            )}
                           </div>
 
-                          {xai.top_destination_vibes?.length > 0 && (
-                            <div className="xai-vibes">
-                              {xai.top_destination_vibes.map((v) => (
-                                <span key={v} className="vibe-tag">{v}</span>
-                              ))}
-                            </div>
-                          )}
-
-                          {xai.user_emotions && (
-                            <div className="xai-emotions">
-                              {Object.entries(xai.user_emotions).map(([uid, emo]) => (
-                                <span key={uid} className={`emotion-tag emotion-${emo}`}>
-                                  {uid.split("_").pop()}: {emo}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-
-                          <button
-                            className="btn xai-toggle-btn"
-                            onClick={() => setExpandedXai(isExpanded ? null : destName)}
-                          >
-                            {isExpanded ? "Hide AI Reasoning" : "Why this destination?"}
-                          </button>
-
-                          {isExpanded && (
-                            <div className="xai-rationale">
-                              {xai.rationale?.split("[").filter(Boolean).map((part, i) => {
-                                const bracket = part.indexOf("]");
-                                if (bracket === -1) return null;
-                                const modelName = part.substring(0, bracket);
-                                const text = part.substring(bracket + 1).trim();
-                                return (
-                                  <div key={i} className="xai-rationale-row">
-                                    <span className="xai-model-tag">{modelName}</span>
-                                    <span className="xai-model-text">{text}</span>
+                          {xai ? (
+                            <div className="xai-section">
+                              <div className="xai-scores">
+                                {[
+                                  ["Semantic", "semantic", xai.semantic_alignment],
+                                  ["Fairness", "fairness", xai.fairness_score],
+                                  ["Enthusiasm", "emotion", xai.group_enthusiasm],
+                                ].map(([label, cls, val]) => (
+                                  <div key={label} className="xai-bar-row">
+                                    <span className="xai-label">{label}</span>
+                                    <div className="xai-bar-track">
+                                      <div className={`xai-bar ${cls}`} style={{ width: `${(val * 100).toFixed(0)}%` }} />
+                                    </div>
+                                    <span className="xai-pct">{(val * 100).toFixed(0)}%</span>
                                   </div>
-                                );
-                              })}
+                                ))}
+                              </div>
+
+                              {xai.top_destination_vibes?.length > 0 && (
+                                <div className="xai-vibes">
+                                  {xai.top_destination_vibes.map(v => <span key={v} className="vibe-tag">{v}</span>)}
+                                </div>
+                              )}
+
+                              {xai.user_emotions && (
+                                <div className="xai-emotions">
+                                  {Object.entries(xai.user_emotions).map(([uid, emo]) => (
+                                    <span key={uid} className={`emotion-tag emotion-${emo}`}>
+                                      {uid.split("_").pop()}: {emo}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+
+                              <button className="btn xai-toggle-btn" onClick={() => setExpandedXai(expanded ? null : name)}>
+                                {expanded ? "Hide AI Reasoning" : "Why this destination?"}
+                              </button>
+
+                              {expanded && (
+                                <div className="xai-rationale">
+                                  {xai.rationale?.split("[").filter(Boolean).map((part, j) => {
+                                    const b = part.indexOf("]");
+                                    if (b === -1) return null;
+                                    return (
+                                      <div key={j} className="xai-rationale-row">
+                                        <span className="xai-model-tag">{part.substring(0, b)}</span>
+                                        <span className="xai-model-text">{part.substring(b + 1).trim()}</span>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="fallback-rationale">
+                              <div className="fallback-rationale-label">AI Rationale</div>
+                              <p>{rec.rationale || "AI-selected based on group constraints."}</p>
                             </div>
                           )}
+
+                          <button onClick={() => toggleRank(name)} className={`btn ${isRanked ? "ranked-btn" : "vote-btn"}`}>
+                            {isRanked ? `Rank #${rankIdx + 1} — Click to undo` : "Select"}
+                          </button>
                         </div>
-                      )}
+                      );
+                    })}
+                  </div>
 
-                      <button
-                        onClick={() => toggleRank(destName)}
-                        className={`btn ${isRanked ? "ranked-btn" : "vote-btn"}`}
-                      >
-                        {isRanked ? `Rank #${rankIndex + 1} (Click to undo)` : "Select"}
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* NEW: Button to finalize and submit the rankings */}
-              {rankedChoices.length > 0 && (
-                <button
-                  onClick={submitRankings}
-                  className="btn submit-votes-btn"
-                >
-                  Submit My {rankedChoices.length} Rankings
-                </button>
+                  {rankedChoices.length > 0 && (
+                    <button onClick={submitRankings} className="btn submit-votes-btn">
+                      Submit {rankedChoices.length} Ranking{rankedChoices.length !== 1 ? "s" : ""}
+                    </button>
+                  )}
+                </>
               )}
-            </>
-          )}
 
-          {trip.host_id === user.id && (
-            <button onClick={handleDeclareWinner} className="btn declare-btn">
-              🔒 End Voting & Declare Winner
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* THE WINNER CELEBRATION */}
-      {trip && trip.status === "Completed" && (
-        <div className="winner-board">
-          <h3>🎉 We Have a Winner! 🎉</h3>
-          <h2>Pack your bags for: {trip.final_decision}</h2>
-          <p>The group has spoken, and the AI has finalized the consensus.</p>
-        </div>
-      )}
-
-      {/* THE CHAT INTERFACE */}
-      <div className="chat-interface">
-        <div className="messages-area">
-          {messages.map((msg, index) => {
-            const textContent = msg.message || msg.content;
-            const senderName =
-              msg.user_name ||
-              (msg.role === "assistant" ? "PackVote AI" : "Traveler");
-
-            const isMine = msg.user_id
-              ? msg.user_id === user.id
-              : senderName === user.name;
-            const isSystem =
-              senderName === "System" || senderName === "PackVote AI";
-
-            return (
-              <div
-                key={index}
-                className={`message-wrapper ${isMine ? "mine" : isSystem ? "system" : "theirs"}`}
-              >
-                {!isMine && !isSystem && (
-                  <span className="sender-name">{senderName}</span>
-                )}
-                <div
-                  className={`message-bubble ${isMine ? "mine" : isSystem ? "system" : "theirs"}`}
-                >
-                  {textContent}
+              {trip.host_id === user.id && (
+                <div className="host-actions">
+                  <button onClick={handleDeclareWinner} className="btn declare-btn">🔒 End Voting & Declare Winner</button>
+                  <button onClick={handleResetToDiscussion} className="btn reset-btn">💬 Back to Discussion</button>
                 </div>
-              </div>
-            );
-          })}
-          <div ref={chatEndRef} />
+              )}
+            </div>
+          )}
+
+          {/* Winner */}
+          {trip?.status === "Completed" && (
+            <div className="winner-board">
+              <h3>🎉 We Have a Winner!</h3>
+              <h2>{trip.final_decision}</h2>
+              <p>The group has spoken. Time to pack your bags!</p>
+            </div>
+          )}
         </div>
 
-        <form onSubmit={handleSendMessage} className="message-form">
-          <input
-            type="text"
-            value={newMessage}
-            onChange={(e) => setNewMessage(e.target.value)}
-            placeholder="Type your budget, dates, or vibes here..."
-            className="message-input"
-            autoComplete="off"
-            disabled={trip?.status === "Voting" || trip?.status === "Completed"}
-          />
-          <button
-            type="submit"
-            className="btn send-btn"
-            disabled={trip?.status === "Voting" || trip?.status === "Completed"}
-          >
-            Send
-          </button>
-        </form>
+        {/* ── Right Chat Panel ── */}
+        <div className="room-chat-panel">
+          <div className="chat-header">
+            <div className="chat-header-dot" />
+            <span>Group Chat — share budget, dates & vibes</span>
+          </div>
+          <div className="chat-interface">
+            <div className="messages-area">
+              {messages.map((msg, i) => {
+                const text = msg.message || msg.content;
+                const sender = msg.user_name || (msg.role === "assistant" ? "PackVote AI" : "Traveler");
+                const isMine = msg.user_id ? msg.user_id === user.id : sender === user.name;
+                const isSys = sender === "System" || sender === "PackVote AI";
+                return (
+                  <div key={i} className={`message-wrapper ${isMine ? "mine" : isSys ? "system" : "theirs"}`}>
+                    {!isMine && !isSys && <span className="sender-name">{sender}</span>}
+                    <div className={`message-bubble ${isMine ? "mine" : isSys ? "system" : "theirs"}`}>{text}</div>
+                  </div>
+                );
+              })}
+              <div ref={chatEndRef} />
+            </div>
+            <form onSubmit={handleSendMessage} className="message-form">
+              <input
+                type="text"
+                value={newMessage}
+                onChange={e => setNewMessage(e.target.value)}
+                placeholder="Share your budget, dates or vibes..."
+                className="message-input"
+                autoComplete="off"
+                disabled={trip?.status === "Voting" || trip?.status === "Completed"}
+              />
+              <button type="submit" className="btn send-btn"
+                disabled={trip?.status === "Voting" || trip?.status === "Completed"}>
+                Send
+              </button>
+            </form>
+          </div>
+        </div>
       </div>
+
+      {/* ── City Focus Modal ── */}
+      {cityModal && (
+        <div className="modal-overlay" onClick={(e) => e.target === e.currentTarget && setCityModal(null)}>
+          <div className="modal-card">
+            <div className="modal-header">
+              <div className="modal-icon">🌍</div>
+              <div>
+                <h3>
+                  {cityModal.auto
+                    ? `Generate places for ${cityModal.detected_cities.join(" & ")}?`
+                    : "Where should we look?"}
+                </h3>
+                <p>
+                  {cityModal.auto
+                    ? `We detected ${cityModal.detected_cities.join(", ")} in your chat. We'll generate 30 real places to visit there.`
+                    : "No specific city was mentioned in your chat. Type one or more cities below — Gemini will generate 30 real places to visit."}
+                </p>
+              </div>
+            </div>
+
+            <div className="modal-body">
+              <input
+                type="text"
+                className="modal-input"
+                placeholder="E.g., Bangalore, Coorg and Ooty  or  Goa or Manali"
+                value={cityInput}
+                onChange={e => { setCityInput(e.target.value); setCityError(""); }}
+                onKeyDown={e => e.key === "Enter" && handleCitySubmit()}
+                autoFocus={!cityModal.auto}
+              />
+              {cityError && <p className="modal-error">{cityError}</p>}
+
+              {!cityModal.auto && (
+                <div className="modal-suggestions">
+                  <span className="modal-suggestions-label">Quick picks:</span>
+                  {["Bangalore", "Goa", "Manali", "Ooty", "Coorg", "Jaipur",
+                    "Bangalore and Coorg", "Goa or Manali"].map(c => (
+                    <button key={c} className="suggestion-chip" onClick={() => setCityInput(c)}>{c}</button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="modal-footer">
+              <button className="btn modal-skip-btn" onClick={handleSkipCity} disabled={cityLoading}>
+                Use global destinations
+              </button>
+              <button className="btn modal-confirm-btn" onClick={handleCitySubmit} disabled={cityLoading}>
+                {cityLoading
+                  ? <><div className="ai-spinner" style={{width:16,height:16,borderWidth:2}} /> Generating 30 places...</>
+                  : cityModal.auto
+                    ? `Yes, generate for ${cityModal.detected_cities.join(" & ")}`
+                    : "Generate & Recommend"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
